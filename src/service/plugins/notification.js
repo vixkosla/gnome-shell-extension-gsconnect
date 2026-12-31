@@ -630,12 +630,17 @@ const NotificationPlugin = GObject.registerClass({
      */
     _handleNotification(packet) {
         // A report that a remote notification has been dismissed
-        if (packet.body.hasOwnProperty('isCancel'))
+        if (packet.body.hasOwnProperty('isCancel')) {
             this.device.hideNotification(packet.body.id);
+            this.device.service?.notificationHub?.removeNotification(
+                this.device.id,
+                packet.body.id
+            );
 
         // A normal, remote notification
-        else if (!this._shouldIgnoreNotification(packet))
+        } else if (!this._shouldIgnoreNotification(packet)) {
             this._receiveNotification(packet);
+        }
     }
 
     /**
@@ -929,14 +934,20 @@ const NotificationPlugin = GObject.registerClass({
 
             // Find TOTP using naive algorithm of
             //   <space or start><6 digits><space or end or period>
+            let totpCode = '';
             const totp = body.match(/(?:\s|^)(\d{6})(?:\s|$|\.)/);
             if (totp) {
                 const [, code] = totp;
+                totpCode = code;
                 buttons.push({
                     label: `Copy ${code}`,
                     action: 'copyText',
                     parameter: new GLib.Variant('(ss)', [id, code]),
                 });
+            } else if (/(?:код|otp|totp|2fa|code|pin|парол|подтвержд|verif)/i.test(body)) {
+                const otpMatch = body.match(/(?:^|[^\d])(\d{4,8})(?:[^\d]|$)/);
+                if (otpMatch)
+                    totpCode = otpMatch[1];
             }
 
             const priority = (!this.settings.get_boolean('ignore-old-notifications') &&
@@ -953,6 +964,28 @@ const NotificationPlugin = GObject.registerClass({
                 priority: priority,
                 action: action,
                 buttons: buttons,
+            });
+
+            // Publish structured event to the Notification Hub D-Bus interface
+            const iconPath = (icon instanceof Gio.FileIcon)
+                ? (icon.get_file()?.get_path() || '')
+                : '';
+            const parsedTime = Number(packet.body.time);
+            this.device.service?.notificationHub?.addNotification({
+                deviceId: this.device.id,
+                deviceName: this.device.name,
+                remoteId: String(packet.body.id),
+                appName: packet.body.appName || '',
+                title: packet.body.title || '',
+                text: packet.body.text || '',
+                time: (Number.isFinite(parsedTime) && parsedTime > 1e12)
+                    ? parsedTime
+                    : Date.now(),
+                isClearable: packet.body.isClearable !== false,
+                requestReplyId: packet.body.requestReplyId || '',
+                actions: Array.isArray(packet.body.actions) ? packet.body.actions : [],
+                totpCode: totpCode,
+                iconPath: iconPath,
             });
         } catch (e) {
             logError(e);
@@ -996,6 +1029,10 @@ const NotificationPlugin = GObject.registerClass({
             type: 'kdeconnect.notification.request',
             body: {cancel: id},
         });
+        this.device.service?.notificationHub?.removeNotification(
+            this.device.id,
+            id
+        );
     }
 
     /**

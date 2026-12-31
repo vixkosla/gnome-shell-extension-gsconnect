@@ -5,6 +5,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
+import NotificationHub from '../src/service/hub.js';
 import * as Utils from '../fixtures/utils.js';
 
 
@@ -467,6 +468,71 @@ describe('The notification plugin', function () {
             });
             await Promise.resolve();
             expect(remotePlugin.device.showNotification.calls.count()).toBe(2);
+        });
+    });
+
+    describe('NotificationHub D-Bus bridge', function () {
+        let hub;
+
+        beforeEach(function () {
+            const devices = new Map([[remotePlugin.device.id, remotePlugin.device]]);
+            hub = new NotificationHub({manager: {devices}});
+        });
+
+        it('tracks notifications, supports reply/action/copyTotp and idempotent dismiss', function () {
+            spyOn(remotePlugin, 'closeNotification').and.callThrough();
+            spyOn(remotePlugin, 'replyNotification');
+            spyOn(remotePlugin, 'activateNotification');
+            spyOn(remotePlugin, 'copyText').and.callThrough();
+
+            hub.addNotification({
+                deviceId: remotePlugin.device.id,
+                deviceName: remotePlugin.device.name,
+                remoteId: 'hub-1',
+                appName: 'Telegram',
+                title: 'Alice',
+                text: 'Привет',
+                time: Date.now(),
+                isClearable: true,
+                requestReplyId: 'reply-123',
+                actions: ['Прочитано'],
+                totpCode: '',
+                iconPath: '',
+            });
+
+            const list = hub.GetNotifications();
+            expect(list.length).toBe(1);
+            expect(list[0].remoteId.unpack()).toBe('hub-1');
+            expect(list[0].appName.unpack()).toBe('Telegram');
+            expect(list[0].actions.deepUnpack()).toEqual(['Прочитано']);
+
+            expect(hub.ReplyNotification(remotePlugin.device.id, 'reply-123', 'Ок')).toBeTrue();
+            expect(remotePlugin.replyNotification).toHaveBeenCalledWith('reply-123', 'Ок', {});
+
+            expect(hub.ActivateAction(remotePlugin.device.id, 'hub-1', 'Прочитано')).toBeTrue();
+            expect(remotePlugin.activateNotification).toHaveBeenCalledWith('hub-1', 'Прочитано');
+
+            expect(hub.DismissNotification(remotePlugin.device.id, 'hub-1')).toBeTrue();
+            expect(remotePlugin.closeNotification).toHaveBeenCalledWith('hub-1');
+            expect(hub.GetNotifications().length).toBe(0);
+
+            hub.addNotification({
+                deviceId: remotePlugin.device.id,
+                deviceName: remotePlugin.device.name,
+                remoteId: 'hub-otp-1',
+                appName: 'Т-Банк',
+                title: 'Т-Банк',
+                text: 'Код подтверждения: 4829',
+                time: Date.now(),
+                isClearable: true,
+                requestReplyId: '',
+                actions: [],
+                totpCode: '4829',
+                iconPath: '',
+            });
+            expect(hub.CopyTotp(remotePlugin.device.id, 'hub-otp-1', '4829')).toBeTrue();
+            expect(remotePlugin.copyText).toHaveBeenCalledWith('hub-otp-1', '4829');
+            expect(hub.GetNotifications().length).toBe(0);
         });
     });
 

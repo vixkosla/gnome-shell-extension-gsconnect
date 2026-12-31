@@ -31,6 +31,7 @@ import './init.js';
 
 import Config from '../config.js';
 import Device from './device.js';
+import NotificationHub from './hub.js';
 import Manager from './manager.js';
 import * as ServiceUI from './ui/service.js';
 import {MissingOpensslError} from '../utils/exceptions.js';
@@ -339,10 +340,16 @@ const Service = GObject.registerClass({
             object_path: object_path,
         });
 
+        this.notificationHub = new NotificationHub(this);
+        this.notificationHub.export(connection);
+
         return true;
     }
 
     vfunc_dbus_unregister(connection, object_path) {
+        if (this.notificationHub !== undefined)
+            this.notificationHub.unexport();
+
         this.manager.destroy();
 
         super.vfunc_dbus_unregister(connection, object_path);

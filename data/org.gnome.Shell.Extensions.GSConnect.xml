@@ -16,6 +16,43 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <property type="s" name="Type" access="read"/>
   </interface>
 
+  <!-- Notification Hub -->
+  <interface name="org.gnome.Shell.Extensions.GSConnect.Notifications">
+    <method name="GetNotifications">
+      <arg direction="out" type="aa{sv}" name="notifications"/>
+    </method>
+    <method name="DismissNotification">
+      <arg direction="in" type="s" name="deviceId"/>
+      <arg direction="in" type="s" name="remoteId"/>
+      <arg direction="out" type="b" name="ok"/>
+    </method>
+    <method name="ReplyNotification">
+      <arg direction="in" type="s" name="deviceId"/>
+      <arg direction="in" type="s" name="requestReplyId"/>
+      <arg direction="in" type="s" name="message"/>
+      <arg direction="out" type="b" name="ok"/>
+    </method>
+    <method name="ActivateAction">
+      <arg direction="in" type="s" name="deviceId"/>
+      <arg direction="in" type="s" name="remoteId"/>
+      <arg direction="in" type="s" name="action"/>
+      <arg direction="out" type="b" name="ok"/>
+    </method>
+    <method name="CopyTotp">
+      <arg direction="in" type="s" name="deviceId"/>
+      <arg direction="in" type="s" name="remoteId"/>
+      <arg direction="in" type="s" name="code"/>
+      <arg direction="out" type="b" name="ok"/>
+    </method>
+    <signal name="NotificationAdded">
+      <arg type="a{sv}" name="notification"/>
+    </signal>
+    <signal name="NotificationRemoved">
+      <arg type="s" name="deviceId"/>
+      <arg type="s" name="remoteId"/>
+    </signal>
+  </interface>
+
   <!-- MPRIS -->
   <interface name="org.mpris.MediaPlayer2">
     <method name="Raise" />

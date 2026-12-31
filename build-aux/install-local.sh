@@ -99,4 +99,23 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
     org.freedesktop.DBus StartServiceByName su "$APP_ID" 0 >/dev/null
 sleep 2
 
-echo "Installed GSConnect fork to ${EXT_DIR}"
+# Install integrated Nothing · Hub files and restart its user service if enabled
+HUB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mobile-tabs"
+if [ -d "$REPO_ROOT/hub" ]; then
+    mkdir -p "$HUB_DIR"
+    cp -a \
+        "$REPO_ROOT/hub/tabs.py" \
+        "$REPO_ROOT/hub/feed_bridge.py" \
+        "$REPO_ROOT/hub/feed_input.py" \
+        "$REPO_ROOT/hub/feed_ui.py" \
+        "$REPO_ROOT/hub/check_feed.py" \
+        "$HUB_DIR/"
+    chmod +x "$HUB_DIR/tabs.py" "$HUB_DIR/check_feed.py"
+
+    if systemctl --user list-unit-files a142-tab-widget.service >/dev/null 2>&1; then
+        echo "Restarting a142-tab-widget.service..."
+        systemctl --user restart a142-tab-widget.service || true
+    fi
+fi
+
+echo "Installed GSConnect fork to ${EXT_DIR} and Nothing · Hub to ${HUB_DIR}"
