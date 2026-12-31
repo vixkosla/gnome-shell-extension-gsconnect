@@ -462,6 +462,8 @@ export const Panel = GObject.registerClass({
         settings = this.pluginSettings('notification');
         this.actions.add_action(settings.create_action('send-notifications'));
         this.actions.add_action(settings.create_action('send-active'));
+        this.actions.add_action(settings.create_action('sync-existing-notifications'));
+        this.actions.add_action(settings.create_action('ignore-old-notifications'));
 
         settings = this.pluginSettings('sftp');
         this.actions.add_action(settings.create_action('automount'));

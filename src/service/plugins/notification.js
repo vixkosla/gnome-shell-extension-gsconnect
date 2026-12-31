@@ -129,6 +129,72 @@ function _isSmsNotification(packet) {
 }
 
 
+// Window after connecting during which re-sent/stale notifications are filtered
+const CONNECT_BURST_WINDOW_MS = 30 * 1000;
+
+// Maximum age (remote clock delta) for unseen notifications in a connect burst
+const STALE_NOTIFICATION_AGE_MS = 2 * 60 * 1000;
+
+// Retention bounds for persisted seen-notification cache
+const SEEN_NOTIFICATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SEEN_NOTIFICATION_MAX = 1000;
+const SEEN_CACHE_SAVE_DELAY_MS = 2000;
+
+
+/**
+ * Build a stable content fingerprint for a remote notification body.
+ *
+ * @param {object} body - A `kdeconnect.notification` packet body
+ * @returns {string} A content fingerprint
+ */
+function _notificationFingerprint(body) {
+    const title = body.title ?? '';
+    const text = body.text ?? '';
+    const fallback = (!title && !text) ? (body.ticker ?? '') : '';
+
+    return [
+        body.appName ?? '',
+        title,
+        text,
+        fallback,
+    ].join('\u0000');
+}
+
+
+/**
+ * Normalize the remote notification timestamp string.
+ *
+ * @param {object} body - A `kdeconnect.notification` packet body
+ * @returns {string} Normalized timestamp string, or empty if absent
+ */
+function _normalizePacketTime(body) {
+    if (body.time === undefined || body.time === null)
+        return '';
+
+    return String(body.time);
+}
+
+
+/**
+ * Compute how old a notification is on the remote device's own clock.
+ * Both `packet.id` (send time) and `packet.body.time` (Android postTime)
+ * originate from the remote device's clock, avoiding local clock-skew issues.
+ *
+ * @param {Core.Packet} packet - A `kdeconnect.notification`
+ * @returns {number|null} Age in milliseconds, or null if unavailable
+ */
+function _getPacketAgeMs(packet) {
+    const sentAt = Number(packet.id);
+    const postedAt = Number(packet.body?.time);
+
+    if (!Number.isFinite(sentAt) || sentAt < 1e12 ||
+        !Number.isFinite(postedAt) || postedAt < 1e12)
+        return null;
+
+    return sentAt - postedAt;
+}
+
+
 /**
  * Remove a local libnotify or Gtk notification.
  *
@@ -192,12 +258,279 @@ const NotificationPlugin = GObject.registerClass({
         );
         this._onApplicationsChanged(this.settings, 'applications');
         this._applicationsChangedSkip = false;
+
+        // Track connection timing and persisted seen-notification history
+        this._lastConnectedAt = 0;
+        this._lastChannel = null;
+        this._seenNotifications = {};
+        this._seenCacheRevision = 0;
+        this._seenCacheSavedRevision = 0;
+        this._seenCacheSaveId = 0;
+        this._loadSeenNotifications();
     }
 
     connected() {
         super.connected();
 
-        this._requestNotifications();
+        this._lastConnectedAt = Date.now();
+        this._lastChannel = this.device.channel;
+
+        if (this.settings.get_boolean('sync-existing-notifications'))
+            this._requestNotifications();
+    }
+
+    disconnected() {
+        super.disconnected();
+
+        this._lastChannel = null;
+    }
+
+    _getSeenCacheFile() {
+        if (!Config.CACHEDIR || !this.device?.id)
+            return null;
+
+        const cachedir = GLib.build_filenamev([
+            Config.CACHEDIR,
+            this.device.id,
+        ]);
+        GLib.mkdir_with_parents(cachedir, 0o700);
+
+        return Gio.File.new_for_path(
+            GLib.build_filenamev([cachedir, `${this.name}.json`])
+        );
+    }
+
+    _loadSeenNotifications() {
+        this._seenNotifications = {};
+
+        try {
+            const file = this._getSeenCacheFile();
+
+            if (file === null || !file.query_exists(null))
+                return;
+
+            const [, contents] = file.load_contents(null);
+            const data = JSON.parse(new TextDecoder().decode(contents));
+
+            if (data && typeof data.seenNotifications === 'object' &&
+                data.seenNotifications !== null &&
+                !Array.isArray(data.seenNotifications))
+                this._seenNotifications = data.seenNotifications;
+
+            this._pruneSeenNotifications(Date.now());
+        } catch (e) {
+            debug(e.message, `${this.device.name}: ${this.name}`);
+            this._seenNotifications = {};
+        }
+    }
+
+    _pruneSeenNotifications(now) {
+        const valid = [];
+
+        for (const [key, entry] of Object.entries(this._seenNotifications)) {
+            if (!entry || typeof entry !== 'object') {
+                delete this._seenNotifications[key];
+                continue;
+            }
+
+            const seenAt = Number(entry.seenAt) || 0;
+
+            if (now - seenAt > SEEN_NOTIFICATION_TTL_MS) {
+                delete this._seenNotifications[key];
+                continue;
+            }
+
+            valid.push([key, seenAt]);
+        }
+
+        if (valid.length > SEEN_NOTIFICATION_MAX) {
+            valid.sort((a, b) => a[1] - b[1]);
+            const excess = valid.length - SEEN_NOTIFICATION_MAX;
+
+            for (let i = 0; i < excess; i++)
+                delete this._seenNotifications[valid[i][0]];
+        }
+    }
+
+    _recordSeenNotification(key, fingerprint, time, now) {
+        this._seenNotifications[key] = {
+            fingerprint: fingerprint,
+            time: time,
+            seenAt: now,
+        };
+        this._pruneSeenNotifications(now);
+        this._seenCacheRevision++;
+        this._scheduleSaveSeenNotifications();
+    }
+
+    _scheduleSaveSeenNotifications() {
+        if (this._seenCacheSaveId !== 0)
+            return;
+
+        this._seenCacheSaveId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            SEEN_CACHE_SAVE_DELAY_MS,
+            () => {
+                this._seenCacheSaveId = 0;
+                this._saveSeenNotificationsAsync();
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
+    async _saveSeenNotificationsAsync() {
+        const revision = this._seenCacheRevision;
+
+        if (revision === this._seenCacheSavedRevision)
+            return;
+
+        const file = this._getSeenCacheFile();
+
+        if (file === null)
+            return;
+
+        try {
+            const payload = JSON.stringify({
+                seenNotifications: this._seenNotifications,
+            });
+            const bytes = new GLib.Bytes(new TextEncoder().encode(payload));
+
+            await file.replace_contents_bytes_async(
+                bytes,
+                null,
+                false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION,
+                this.cancellable
+            );
+
+            if (revision > this._seenCacheSavedRevision)
+                this._seenCacheSavedRevision = revision;
+        } catch (e) {
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                debug(e.message, `${this.device.name}: ${this.name}`);
+        }
+    }
+
+    _saveSeenNotificationsSync() {
+        if (this._seenCacheRevision === this._seenCacheSavedRevision)
+            return;
+
+        const file = this._getSeenCacheFile();
+
+        if (file === null)
+            return;
+
+        try {
+            const payload = JSON.stringify({
+                seenNotifications: this._seenNotifications,
+            });
+
+            file.replace_contents(
+                payload,
+                null,
+                false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION,
+                null
+            );
+
+            this._seenCacheSavedRevision = this._seenCacheRevision;
+        } catch (e) {
+            debug(e.message, `${this.device.name}: ${this.name}`);
+        }
+    }
+
+    clearCache() {
+        this._seenNotifications = {};
+        this._seenCacheRevision = 0;
+        this._seenCacheSavedRevision = 0;
+
+        if (this._seenCacheSaveId !== 0) {
+            GLib.source_remove(this._seenCacheSaveId);
+            this._seenCacheSaveId = 0;
+        }
+
+        try {
+            const file = this._getSeenCacheFile();
+
+            if (file !== null && file.query_exists(null))
+                file.delete(null);
+        } catch (e) {
+            debug(e.message, `${this.device.name}: ${this.name}`);
+        }
+    }
+
+    _syncChannelConnection(now) {
+        if (this.device.channel && this.device.channel !== this._lastChannel) {
+            this._lastChannel = this.device.channel;
+            this._lastConnectedAt = now;
+        }
+    }
+
+    /**
+     * Decide whether an incoming notification is an old or duplicate re-send
+     * that should be suppressed, and update the persisted seen history.
+     *
+     * @param {Core.Packet} packet - A `kdeconnect.notification`
+     * @param {number} [now] - Current timestamp in milliseconds
+     * @returns {boolean} %true if the notification should be ignored
+     */
+    _shouldIgnoreNotification(packet, now = Date.now()) {
+        this._syncChannelConnection(now);
+
+        if (!this.settings.get_boolean('ignore-old-notifications'))
+            return false;
+
+        const body = packet.body;
+        const id = body.id;
+
+        if (id === undefined || id === null)
+            return false;
+
+        const key = String(id);
+        const fingerprint = _notificationFingerprint(body);
+        const packetTime = _normalizePacketTime(body);
+        const isSilent = Boolean(body.silent);
+        const inConnectWindow =
+            this._lastConnectedAt > 0 &&
+            (now - this._lastConnectedAt) <= CONNECT_BURST_WINDOW_MS;
+        const packetAgeMs = _getPacketAgeMs(packet);
+        const isStale = packetAgeMs !== null &&
+            packetAgeMs > STALE_NOTIFICATION_AGE_MS;
+
+        const prev = this._seenNotifications[key];
+        const sameContent =
+            prev !== undefined && prev.fingerprint === fingerprint;
+        const sameTime =
+            prev !== undefined &&
+            packetTime !== '' &&
+            prev.time === packetTime;
+
+        // 1. Duplicate of a previously recorded notification
+        if (sameContent && (sameTime || isSilent || inConnectWindow)) {
+            this._recordSeenNotification(key, fingerprint, packetTime, now);
+            debug(`Ignoring duplicate notification: ${body.appName}: ${body.title}`);
+            return true;
+        }
+
+        // 2. Pre-existing / silent notifications dumped on connect or muted.
+        //    Allow non-connect-burst silent updates when content changed on a
+        //    known ID (compat with older Android FLAG_ONLY_ALERT_ONCE chats).
+        if (isSilent && (inConnectWindow || !prev)) {
+            this._recordSeenNotification(key, fingerprint, packetTime, now);
+            debug(`Ignoring silent notification: ${body.appName}: ${body.title}`);
+            return true;
+        }
+
+        // 3. Unseen stale notifications pushed during a connect burst without
+        //    the silent flag (measured on the remote device's own clock)
+        if (inConnectWindow && isStale && !prev) {
+            this._recordSeenNotification(key, fingerprint, packetTime, now);
+            debug(`Ignoring stale notification: ${body.appName}: ${body.title}`);
+            return true;
+        }
+
+        this._recordSeenNotification(key, fingerprint, packetTime, now);
+        return false;
     }
 
     handlePacket(packet) {
@@ -293,10 +626,6 @@ const NotificationPlugin = GObject.registerClass({
     /**
      * Handle an incoming notification or closed report.
      *
-     * FIXME: upstream kdeconnect-android is tagging many notifications as
-     *        `silent`, causing them to never be shown. Since we already handle
-     *        duplicates in the Shell, we ignore that flag for now.
-     *
      * @param {Core.Packet} packet - A `kdeconnect.notification`
      */
     _handleNotification(packet) {
@@ -305,7 +634,7 @@ const NotificationPlugin = GObject.registerClass({
             this.device.hideNotification(packet.body.id);
 
         // A normal, remote notification
-        else
+        else if (!this._shouldIgnoreNotification(packet))
             this._receiveNotification(packet);
     }
 
@@ -610,12 +939,18 @@ const NotificationPlugin = GObject.registerClass({
                 });
             }
 
+            const priority = (!this.settings.get_boolean('ignore-old-notifications') &&
+                packet.body.silent)
+                ? Gio.NotificationPriority.LOW
+                : Gio.NotificationPriority.NORMAL;
+
             // Show the notification
             this.device.showNotification({
                 id: id,
                 title: title,
                 body: body,
                 icon: icon,
+                priority: priority,
                 action: action,
                 buttons: buttons,
             });
@@ -715,6 +1050,13 @@ const NotificationPlugin = GObject.registerClass({
 
     destroy() {
         this.settings.disconnect(this._applicationsChangedId);
+
+        if (this._seenCacheSaveId !== 0) {
+            GLib.source_remove(this._seenCacheSaveId);
+            this._seenCacheSaveId = 0;
+        }
+
+        this._saveSeenNotificationsSync();
 
         if (this._listener !== undefined) {
             this._listener.disconnect(this._notificationAddedId);

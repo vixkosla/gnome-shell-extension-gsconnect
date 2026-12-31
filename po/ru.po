@@ -1280,3 +1280,12 @@ msgstr "Сервис недоступен"
 msgid "Open in Browser"
 msgstr "Открыть в браузере"
 
+#: data/ui/preferences-device-panel.ui:1300
+msgid "Ignore Old & Duplicate Notifications"
+msgstr "Игнорировать старые и повторные уведомления"
+
+#: data/ui/preferences-device-panel.ui:1359
+msgid "Sync Existing Notifications on Connect"
+msgstr "Запрашивать существующие уведомления при подключении"
+
+

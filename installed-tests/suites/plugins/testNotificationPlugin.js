@@ -8,23 +8,25 @@ import GLib from 'gi://GLib';
 import * as Utils from '../fixtures/utils.js';
 
 
+const nowString = () => `${Date.now()}`;
+
 const Notifications = {
     withoutIcon: {
         appName: 'Application',
-        id: 'test-notification',
+        id: 'test-notification-without-icon',
         title: 'Notification Title',
         text: 'Notification Body',
         ticker: 'Notification Title - Notification Body',
-        time: '1599103247103',
+        time: nowString(),
         isClearable: true,
     },
     withIcon: {
         appName: 'Application',
-        id: 'test-notification',
+        id: 'test-notification-with-icon',
         title: 'Notification Title',
         text: 'Notification Body',
         ticker: 'Notification Title - Notification Body',
-        time: '1599103247103',
+        time: nowString(),
         isClearable: true,
         icon: new Gio.FileIcon({
             file: Gio.File.new_for_uri(Utils.getDataUri('album.png')),
@@ -32,21 +34,21 @@ const Notifications = {
     },
     repliable: {
         appName: 'Application',
-        id: 'test-notification',
+        id: 'test-notification-repliable',
         title: 'Notification Title',
         text: 'Notification Body',
         ticker: 'Notification Title - Notification Body',
-        time: '1599103247103',
+        time: nowString(),
         isClearable: true,
         requestReplyId: GLib.uuid_string_random(),
     },
     actionable: {
         appName: 'Application',
-        id: 'test-notification',
+        id: 'test-notification-actionable',
         title: 'Notification Title',
         text: 'Notification Body',
         ticker: 'Notification Title - Notification Body',
-        time: '1599103247103',
+        time: nowString(),
         isClearable: true,
         actions: ['One', 'Two', 'Three'],
     },
@@ -127,16 +129,29 @@ describe('The notification plugin', function () {
             expect(localPlugin.device.get_action_enabled(action)).toBeTrue();
     });
 
-    it('request notifications when connected', async function () {
-        spyOn(remotePlugin, '_handleNotificationRequest');
+    it('does not request existing notifications on connect by default', function () {
+        spyOn(localPlugin.device, 'sendPacket').and.callThrough();
 
         localPlugin.connected();
 
-        await remotePlugin.awaitPacket('kdeconnect.notification.request', {
-            request: true,
-        });
+        expect(localPlugin.device.sendPacket).not.toHaveBeenCalled();
+    });
 
-        expect(remotePlugin._handleNotificationRequest).toHaveBeenCalled();
+    it('requests existing notifications when sync-existing-notifications is enabled', async function () {
+        spyOn(remotePlugin, '_handleNotificationRequest');
+        localPlugin.settings.set_boolean('sync-existing-notifications', true);
+
+        try {
+            localPlugin.connected();
+
+            await remotePlugin.awaitPacket('kdeconnect.notification.request', {
+                request: true,
+            });
+
+            expect(remotePlugin._handleNotificationRequest).toHaveBeenCalled();
+        } finally {
+            localPlugin.settings.set_boolean('sync-existing-notifications', false);
+        }
     });
 
     describe('can send and receive notifications', function () {
@@ -150,15 +165,308 @@ describe('The notification plugin', function () {
         });
 
         it('with icons', async function () {
+            const expected = {...Notifications.withIcon};
+            delete expected.icon;
+
             localPlugin._listener.fakeNotification(Notifications.withIcon);
 
-            await remotePlugin.awaitPacket('kdeconnect.notification',
-                Notifications.withoutIcon);
+            await remotePlugin.awaitPacket('kdeconnect.notification', expected);
 
             // while (!remotePlugin.device.showNotification.calls.any())
             //     await Promise.idle();
 
             // expect(remotePlugin.device.showNotification).toHaveBeenCalled();
+        });
+    });
+
+    describe('filters old and duplicate notifications', function () {
+        beforeEach(function () {
+            remotePlugin.clearCache();
+            remotePlugin.settings.set_boolean('ignore-old-notifications', true);
+            remotePlugin._lastConnectedAt = Date.now();
+            remotePlugin._lastChannel = remotePlugin.device.channel;
+        });
+
+        afterEach(function () {
+            remotePlugin.clearCache();
+            remotePlugin.settings.set_boolean('ignore-old-notifications', true);
+        });
+
+        it('suppresses exact duplicates re-sent on reconnect', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Telegram',
+                    id: 'dup-1',
+                    title: 'Alice',
+                    text: 'Hello',
+                    time: String(now - 500),
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+
+            // Reconnect and re-send the exact same notification
+            remotePlugin.connected();
+            remotePlugin.handlePacket({
+                ...packet,
+                id: now + 5000,
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+        });
+
+        it('persists seen notifications across plugin reload', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Telegram',
+                    id: 'persist-1',
+                    title: 'Bob',
+                    text: 'Already seen before reboot',
+                    time: String(now - 1000),
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+
+            // Flush to disk and reload from disk (simulates daemon restart)
+            remotePlugin._saveSeenNotificationsSync();
+            remotePlugin._seenNotifications = {};
+            remotePlugin._loadSeenNotifications();
+
+            remotePlugin.connected();
+            remotePlugin.handlePacket({
+                ...packet,
+                id: now + 600000,
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+        });
+
+        it('suppresses unseen silent notifications on connect', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Gmail',
+                    id: 'silent-old-1',
+                    title: 'Old mail',
+                    text: 'From yesterday',
+                    time: String(now - 3600 * 1000),
+                    silent: true,
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification).not.toHaveBeenCalled();
+        });
+
+        it('suppresses unseen stale notifications during connect burst without silent flag', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Gmail',
+                    id: 'stale-burst-1',
+                    title: 'Old mail',
+                    text: 'Posted 10 minutes ago',
+                    time: String(now - 10 * 60 * 1000),
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification).not.toHaveBeenCalled();
+        });
+
+        it('shows genuine new notifications arriving during connect burst', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Bank',
+                    id: 'fresh-burst-1',
+                    title: 'Security',
+                    text: 'Code 123456',
+                    time: String(now - 1000),
+                    silent: false,
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+        });
+
+        it('shows updated chat message content outside connect burst even when silent', async function () {
+            const now = Date.now();
+            const basePacket = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Telegram',
+                    id: 'chat-1',
+                    title: 'Alice',
+                    text: 'First message',
+                    time: String(now - 500),
+                    silent: false,
+                },
+            };
+
+            remotePlugin.handlePacket(basePacket);
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+
+            // Simulate connection being stable (past 30s connect burst window)
+            remotePlugin._lastConnectedAt = now - 60 * 1000;
+
+            // Older kdeconnect-android FLAG_ONLY_ALERT_ONCE chat update
+            remotePlugin.handlePacket({
+                ...basePacket,
+                id: now + 60 * 1000,
+                body: {
+                    ...basePacket.body,
+                    text: 'Second message',
+                    silent: true,
+                },
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(2);
+        });
+
+        it('shows repeated identical text with newer timestamp outside connect burst', async function () {
+            const now = Date.now();
+            remotePlugin._lastConnectedAt = now - 120 * 1000;
+
+            remotePlugin.handlePacket({
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Reminder',
+                    id: 'rem-1',
+                    title: 'Drink water',
+                    text: 'Time to hydrate',
+                    time: String(now - 200),
+                },
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+
+            remotePlugin.handlePacket({
+                id: now + 60 * 1000,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Reminder',
+                    id: 'rem-1',
+                    title: 'Drink water',
+                    text: 'Time to hydrate',
+                    time: String(now + 60 * 1000 - 200),
+                },
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(2);
+        });
+
+        it('detects channel swaps without connected() firing', async function () {
+            const now = Date.now();
+            remotePlugin._lastConnectedAt = now - 120 * 1000;
+
+            // Simulate fast channel swap where device.channel changed object
+            remotePlugin._lastChannel = {};
+
+            remotePlugin.handlePacket({
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Mail',
+                    id: 'swap-stale-1',
+                    title: 'Old email',
+                    text: 'From earlier',
+                    time: String(now - 10 * 60 * 1000),
+                },
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification).not.toHaveBeenCalled();
+        });
+
+        it('respects ignore-old-notifications=false and lowers priority for silent', async function () {
+            remotePlugin.settings.set_boolean('ignore-old-notifications', false);
+            const now = Date.now();
+
+            remotePlugin.handlePacket({
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Mail',
+                    id: 'raw-silent-1',
+                    title: 'Silent mail',
+                    text: 'Shown with low priority',
+                    time: String(now - 3600 * 1000),
+                    silent: true,
+                },
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+
+            const notif = remotePlugin.device.showNotification.calls.first().args[0];
+            expect(notif.priority).toBe(Gio.NotificationPriority.LOW);
+        });
+
+        it('persists seen cache asynchronously and clears it on clearCache()', async function () {
+            const now = Date.now();
+            const packet = {
+                id: now,
+                type: 'kdeconnect.notification',
+                hasPayload: () => false,
+                body: {
+                    appName: 'Telegram',
+                    id: 'async-cache-1',
+                    title: 'Carol',
+                    text: 'Persist me async',
+                    time: String(now - 500),
+                },
+            };
+
+            remotePlugin.handlePacket(packet);
+            await remotePlugin._saveSeenNotificationsAsync();
+
+            const cacheFile = remotePlugin._getSeenCacheFile();
+            expect(cacheFile.query_exists(null)).toBeTrue();
+
+            remotePlugin.clearCache();
+            expect(cacheFile.query_exists(null)).toBeFalse();
+
+            // After clearCache(), the same notification is treated as unseen
+            remotePlugin._lastConnectedAt = now - 60 * 1000;
+            remotePlugin.handlePacket({
+                ...packet,
+                id: now + 1000,
+            });
+            await Promise.resolve();
+            expect(remotePlugin.device.showNotification.calls.count()).toBe(2);
         });
     });
 
