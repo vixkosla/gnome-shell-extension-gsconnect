@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """Nothing · Hub — unified desktop hub integrated with the GSConnect fork."""
+import atexit
 import fcntl
 import html
 import http.client
@@ -116,11 +117,7 @@ def read_firefox_tabs(sock_name):
                 continue
             title = " ".join(html.unescape(t.get("title") or u.hostname).split())[:140]
             tabs.append((title, u.hostname, url))
-        return (
-            "Firefox  ·  Вкладки: " + str(len(tabs))
-            if tabs
-            else "Firefox  ·  нет открытых веб-страниц"
-        ), tabs
+        return (f"Вкладки Firefox ({len(tabs)})" if tabs else "Firefox: нет открытых страниц"), tabs
     finally:
         if port:
             try:
@@ -164,28 +161,13 @@ def read_cdp_tabs(sock_name, prefer_pkg=None):
             if pkg == "com.brave.browser"
             else ("Jelly" if "jelly" in pkg else (ver.get("Browser") or "Браузер").split("/")[0])
         )
-        return (
-            f"{label}  ·  {len(tabs)} вкладок" if tabs else f"{label}  ·  нет открытых страниц"
-        ), tabs
+        return (f"Вкладки {label} ({len(tabs)})" if tabs else f"{label}: нет открытых страниц"), tabs
     finally:
         if port:
             try:
                 adb("forward", "--remove", "tcp:" + str(port))
             except Exception:
                 pass
-
-
-def tailscale_phone_online():
-    """Return True if nothing-phone-evox is online in Tailscale."""
-    try:
-        raw = sp.check_output(["tailscale", "status", "--json"], stderr=sp.DEVNULL, timeout=2, text=True)
-        data = json.loads(raw)
-        for peer in (data.get("Peer") or {}).values():
-            if peer.get("HostName") == "nothing-phone-evox":
-                return bool(peer.get("Online", False))
-    except Exception:
-        pass
-    return False
 
 
 def read_device_meta():
@@ -227,25 +209,27 @@ def read_device_meta():
 
 
 def readtabs():
+    """Return (device_name, tabs_title, pill, pill_style, usb_connected, online, tabs)."""
+    gs = feed_bridge.gsconnect_status()
+    dev_name = gs[2] if gs else "Nothing Phone 2a"
     meta = read_device_meta()
+
     if meta is None:
-        # Wireless mode: distinguish GSConnect Wi-Fi and Tailscale honestly
-        # without pretending FlClashX VPN state was verified (vpn_state=None).
-        gs = feed_bridge.gsconnect_status()
-        ts_up = tailscale_phone_online()
+        ts_up, _ts_ip, _ts_host = feed_bridge.tailscale_phone_info()
         if gs:
-            _, _name, pct, charging = gs
+            _, _, name, pct, charging = gs
             bat = (f"⚡ {pct}%" if charging else f"{pct}%") if pct is not None else ""
             net_tag = "Wi-Fi + TS" if ts_up else "Wi-Fi"
-            pill = f"{bat}  ·  {net_tag}" if bat else net_tag
-            return "Вкладки браузера · нужен USB", pill, None, []
+            pill = f"{bat}  {net_tag}" if bat else net_tag
+            return name, "Вкладки телефона", pill, "link", False, True, []
         if ts_up:
-            return "На связи по Tailscale (4G/Wi-Fi)", "Tailscale", None, []
-        return "Телефон не подключён (USB / Wi-Fi)", "Не в сети", False, []
-    bat, vpn_label, vpn_up, jelly_pid, unix_raw = meta
-    pill = f"{bat}  ·  {vpn_label}" if bat else vpn_label
+            return dev_name, "Вкладки телефона", "Tailscale", "link", False, True, []
+        return dev_name, "Вкладки телефона", "Не в сети", "warn", False, False, []
 
-    # 1. Firefox Gecko remote debugging socket
+    bat, vpn_label, vpn_up, jelly_pid, unix_raw = meta
+    pill = f"{bat}  {vpn_label}" if bat else vpn_label
+    pill_style = "ok" if vpn_up else "warn"
+
     ff_socks = list(
         dict.fromkeys(
             re.findall(
@@ -258,11 +242,10 @@ def readtabs():
     for sock in ff_socks:
         try:
             msg, tabs = read_firefox_tabs(sock)
-            return msg, pill, vpn_up, tabs
+            return dev_name, msg, pill, pill_style, True, True, tabs
         except Exception:
             continue
 
-    # 2. Chromium / Brave remote debugging sockets
     cdp_socks = list(
         dict.fromkeys(
             re.findall(r"@((?:chrome|brave)_devtools_remote(?:_\d+)?)\s*$", unix_raw, re.M)
@@ -272,24 +255,21 @@ def readtabs():
         try:
             res = read_cdp_tabs(sock, prefer_pkg="com.brave.browser")
             if res:
-                return res[0], pill, vpn_up, res[1]
+                return dev_name, res[0], pill, pill_style, True, True, res[1]
         except Exception:
             continue
 
-    # 3. Fallback: Jelly browser WebView socket
     if jelly_pid:
         sock = f"webview_devtools_remote_{jelly_pid.split()[0]}"
         if f"@{sock}" in unix_raw:
             try:
                 res = read_cdp_tabs(sock, prefer_pkg="org.lineageos.jelly")
                 if res and res[1]:
-                    return res[0], pill, vpn_up, res[1]
+                    return dev_name, res[0], pill, pill_style, True, True, res[1]
             except Exception:
                 pass
 
-    if ff_socks:
-        return "Firefox спит · откройте браузер на телефоне", pill, vpn_up, []
-    return "Откройте Firefox на телефоне для списка вкладок", pill, vpn_up, []
+    return dev_name, "Вкладки телефона", pill, pill_style, True, True, []
 
 
 def _looks_like_url(raw):
@@ -307,10 +287,9 @@ def _looks_like_url(raw):
 
 
 def send_url_to_phone(raw_text):
-    """Send URL (open on phone) or plain text (share to phone clipboard)."""
     text = (raw_text or "").strip()
     if not text:
-        return False, "Пусто"
+        return False, "Буфер обмена пуст"
 
     url = _looks_like_url(text)
     if url:
@@ -322,21 +301,23 @@ def send_url_to_phone(raw_text):
             ok, _msg = feed_bridge.gsconnect_action("shareUri", url)
             if ok:
                 return True, f"Отправлено по Wi-Fi: {u.hostname}"
-            return False, "Телефон недоступен (ни USB, ни Wi-Fi)"
+            return False, "Телефон недоступен"
 
     ok, msg = feed_bridge.gsconnect_share_text(text)
     if ok:
-        return True, "Текст отправлен на телефон (Wi-Fi)"
+        return True, "Текст отправлен на телефон"
     return False, msg
 
 
 if "--test" in sys.argv:
-    msg, pill, vpn, tabs = readtabs()
+    dev_name, msg, pill, style, usb, online, tabs = readtabs()
     media_st = feed_bridge.media()
     hub_items = feed_bridge.hub_get_notifications()
+    hub_cfg = feed_bridge.hub_get_config()
     hub_count = len(hub_items) if hub_items is not None else "unavailable"
     print(
-        f"{msg} | {pill} | vpn={vpn} | tabs={len(tabs)} | hub_notifs={hub_count} | media={media_st}"
+        f"{dev_name} | {pill} ({style}) | usb={usb} online={online} tabs={len(tabs)} "
+        f"| hub_notifs={hub_count} hub_clients={hub_cfg['hubClients'] if hub_cfg else 'n/a'} | media={media_st}"
     )
     sys.exit(0)
 
@@ -357,49 +338,253 @@ lock.flush()
 css = Gtk.CssProvider()
 css.load_from_data(
     b"""
-    window#phone, #phone {background-color:#0f0f14;color:#f4f2fa}
-    #phone scrolledwindow, #phone viewport {background:transparent; border:0}
-    #phone button {background:#1c1b25; color:#ebe7f7; border:1px solid #2b2938; border-radius:10px; box-shadow:none; padding:5px 10px; transition:background 120ms ease}
-    #phone button:hover {background:#2a2838; border-color:#3f3a55}
-    #phone button.accent {background:#5b42a8; color:#ffffff; border-color:#7458cc}
-    #phone button.accent:hover {background:#6e52c2}
-    #phone button.icon-btn {padding:5px 8px; min-width:30px}
-    #phone entry {background:#16151e; color:#ffffff; border:1px solid #2e2c3d; border-radius:10px; padding:6px 10px}
-    #phone entry:focus {border-color:#7c5ce0}
-    #phone label {text-shadow:none}
-    #phone .pill-ok {color:#6ee7b7; font-size:12px; font-weight:bold}
-    #phone .pill-off {color:#fca5a5; font-size:12px; font-weight:bold}
-    #phone .pill-unknown {color:#c4b5fd; font-size:12px; font-weight:bold}
-    #phone .section {color:#a78bfa; font-size:11px; font-weight:bold; letter-spacing:0.4px}
-    #phone .primary {color:#f8f7fc; font-weight:bold}
-    #phone .card {background:#181721; border:1px solid #262434; border-radius:12px; padding:10px 12px}
-    #phone .card button {padding:2px 7px; min-height:20px; background:#252333; border-color:#333046}
-    #phone .card button:hover {background:#34314a}
-    #phone .card button.accent {background:#5b42a8; border-color:#7458cc; color:#ffffff}
-    #phone .card button.accent:hover {background:#6e52c2}
-    #phone .muted {color:#948ca8; font-size:12px}
-    #phone .toast {background:#221e33; color:#d8ccff; border:1px solid #49387a; border-radius:9px; padding:6px 10px; font-size:12px}
+    window#phone, #phone, #phone .root-canvas {
+        background-color: #0d0e11;
+        color: #f2f3f5;
+        font-family: "Inter", "Adwaita Sans", sans-serif;
+        font-size: 13px;
+    }
+    #phone .root-canvas {
+        padding: 14px;
+    }
+    #phone scrolledwindow, #phone viewport {
+        background: transparent;
+        border: 0;
+    }
+    #phone label {
+        text-shadow: none;
+    }
+    #phone .mono {
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11px;
+    }
+    #phone .device-title {
+        font-size: 15px;
+        font-weight: 600;
+        color: #f5f6f8;
+    }
+    #phone .subhead {
+        font-size: 12px;
+        font-weight: 600;
+        color: #c9ced8;
+    }
+    #phone .app-name {
+        font-size: 12px;
+        font-weight: 600;
+        color: #dce0e8;
+    }
+    #phone .origin-tag {
+        font-size: 10px;
+        font-weight: 500;
+        color: #8b92a1;
+        background: #1c1f27;
+        border: 1px solid #282c38;
+        border-radius: 6px;
+        padding: 1px 6px;
+    }
+    #phone .primary {
+        color: #f2f3f5;
+        font-size: 13px;
+        font-weight: 500;
+    }
+    #phone .body-text {
+        color: #9ba1b0;
+        font-size: 12px;
+    }
+    #phone .muted {
+        color: #858c9b;
+        font-size: 12px;
+    }
+    #phone .setting-lbl {
+        color: #d6dae3;
+        font-size: 12px;
+    }
+    #phone .nothing-dot {
+        color: #e63946;
+        font-size: 10px;
+    }
+    #phone .status-pill {
+        background: #171920;
+        color: #cfd4de;
+        border: 1px solid #272b36;
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11px;
+        font-weight: 500;
+    }
+    #phone .status-pill.ok {
+        background: #10241c;
+        color: #34d399;
+        border-color: #1e4b3a;
+    }
+    #phone .status-pill.warn {
+        background: #231316;
+        color: #f87171;
+        border-color: #4f2027;
+    }
+    #phone .status-pill.link {
+        background: #171a22;
+        color: #d6dae3;
+        border-color: #2c3140;
+    }
+    #phone button {
+        background: #181a21;
+        color: #e2e5ec;
+        border: 1px solid #272b36;
+        border-radius: 9px;
+        box-shadow: none;
+        padding: 5px 9px;
+        font-size: 12px;
+        font-weight: 500;
+        min-height: 26px;
+    }
+    #phone button:hover {
+        background: #21252f;
+        border-color: #373d4e;
+    }
+    #phone button:disabled {
+        opacity: 0.45;
+    }
+    #phone button.icon-btn {
+        padding: 4px 7px;
+        min-width: 28px;
+    }
+    #phone button.ghost-btn {
+        background: transparent;
+        border-color: transparent;
+        color: #8f95a3;
+        padding: 2px 6px;
+        min-height: 20px;
+        min-width: 22px;
+        border-radius: 7px;
+    }
+    #phone button.ghost-btn:hover {
+        background: #21252f;
+        color: #f2f3f5;
+    }
+    #phone button.seg-btn {
+        background: #14161b;
+        border-color: #232630;
+        color: #9ba1b0;
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 12px;
+        font-weight: 500;
+    }
+    #phone button.seg-btn:hover {
+        background: #1d2029;
+        color: #e2e5ec;
+    }
+    #phone button.seg-btn.tab-active {
+        background: #f2f3f5;
+        border-color: #f2f3f5;
+        color: #0d0e11;
+        font-weight: 600;
+    }
+    #phone button.chip-btn {
+        background: #1e212a;
+        border: 1px solid #2d3240;
+        color: #dce0e8;
+        border-radius: 7px;
+        padding: 3px 9px;
+        min-height: 22px;
+        font-size: 11px;
+        font-weight: 500;
+    }
+    #phone button.chip-btn:hover {
+        background: #292d3a;
+        border-color: #41485b;
+    }
+    #phone button.otp-btn {
+        background: #f2f3f5;
+        border: 1px solid #f2f3f5;
+        color: #0d0e11;
+        border-radius: 7px;
+        padding: 3px 10px;
+        min-height: 22px;
+        font-size: 11px;
+        font-weight: 600;
+    }
+    #phone button.otp-btn:hover {
+        background: #ffffff;
+    }
+    #phone entry {
+        background: #0f1116;
+        color: #f2f3f5;
+        border: 1px solid #2a2e3a;
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+    }
+    #phone entry:focus {
+        border-color: #f2f3f5;
+    }
+    #phone .media-strip, #phone .card {
+        background: #14161b;
+        border: 1px solid #22252e;
+        border-radius: 12px;
+        padding: 10px 12px;
+    }
+    #phone .drawer {
+        background: #12141a;
+        border: 1px solid #262a35;
+        border-radius: 12px;
+        padding: 10px 12px;
+    }
+    #phone .toast {
+        background: #1b1f29;
+        color: #e5e8f0;
+        border: 1px solid #343a4b;
+        border-radius: 9px;
+        padding: 7px 11px;
+        font-size: 12px;
+    }
+    #phone switch {
+        background: #232732;
+        border: 1px solid #343a4b;
+        border-radius: 999px;
+    }
+    #phone switch slider {
+        background: #9ba1b0;
+        border: none;
+        border-radius: 999px;
+    }
+    #phone switch:checked {
+        background: #f2f3f5;
+        border-color: #f2f3f5;
+    }
+    #phone switch:checked slider {
+        background: #0d0e11;
+        border: none;
+    }
     """
 )
 Gtk.StyleContext.add_provider_for_screen(
     Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
 )
 
-w = Gtk.Window(title="Nothing · Hub")
+w = Gtk.Window(title="Nothing Hub")
 w.set_name("phone")
-w.set_default_size(468, 690)
+w.set_default_size(484, 700)
 w.set_icon_name("phone")
 w.connect("delete-event", lambda *a: w.hide() or True)
 
-box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=14)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+box.get_style_context().add_class("root-canvas")
 w.add(box)
 
 hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-title = Gtk.Label(xalign=0)
-title.set_markup('<span size="large" weight="bold">Nothing · Hub</span>')
-pill_lbl = Gtk.Label(xalign=1)
-pill_lbl.get_style_context().add_class("muted")
+title = Gtk.Label(label="Nothing Phone 2a", xalign=0)
+title.set_ellipsize(3)
+title.get_style_context().add_class("device-title")
+pill_lbl = Gtk.Label(label="Подключение…", xalign=1)
+pill_lbl.get_style_context().add_class("status-pill")
+settings_btn = Gtk.Button.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON)
+settings_btn.set_tooltip_text("Настройки фильтров и Tailscale")
+settings_btn.get_style_context().add_class("icon-btn")
 hdr.pack_start(title, True, True, 0)
+hdr.pack_end(settings_btn, False, False, 0)
 hdr.pack_end(pill_lbl, False, False, 0)
 box.add(hdr)
 
@@ -418,9 +603,9 @@ rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 scroll.add(rows)
 
 send_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-send_entry = Gtk.Entry(placeholder_text="URL или текст → на телефон (USB / Wi-Fi)")
+send_entry = Gtk.Entry(placeholder_text="Ссылка или текст → на телефон")
 send_btn = Gtk.Button(label="Отправить")
-send_btn.get_style_context().add_class("accent")
+send_btn.get_style_context().add_class("otp-btn")
 send_box.pack_start(send_entry, True, True, 0)
 send_box.pack_end(send_btn, False, False, 0)
 box.add(send_box)
@@ -439,6 +624,18 @@ menu = None
 
 def launch_pc(url):
     sp.Popen(["xdg-open", url], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def launch_mirror():
+    try:
+        sp.Popen(
+            ["scrcpy", "-s", SERIAL, "--max-size=1600", "--max-fps=60", "--no-audio"],
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        feed.show_toast("Запуск scrcpy…")
+    except Exception as exc:
+        feed.show_toast(f"scrcpy: {exc}")
 
 
 def do_send(url_or_text):
@@ -476,11 +673,11 @@ def render(*_):
         btn = Gtk.Button()
         lbl = Gtk.Label(xalign=0)
         lbl.set_ellipsize(3)
-        lbl.set_max_width_chars(40)
+        lbl.set_max_width_chars(42)
         lbl.set_markup(
             "<b>"
             + GLib.markup_escape_text(name)
-            + '</b>\n<span size="small" foreground="#a78bfa">'
+            + '</b>\n<span size="small" foreground="#8f95a3">'
             + GLib.markup_escape_text(host)
             + "</span>"
         )
@@ -490,28 +687,25 @@ def render(*_):
     rows.show_all()
 
 
-def update(message, pill, vpn_up, tabs):
+def update(dev_name, tabs_title, pill, pill_style, usb_connected, online, tabs):
     global data, busy, last_state, menu
     busy = False
-    state = (message, pill, vpn_up, tuple(tabs))
+    state = (dev_name, tabs_title, pill, pill_style, usb_connected, online, tuple(tabs))
     if state == last_state:
         return False
     last_state = state
     data = tabs
-    feed.tabs(message, pill, tabs)
+    title.set_text(dev_name)
     pill_lbl.set_text(pill)
     ctx = pill_lbl.get_style_context()
-    ctx.remove_class("pill-ok")
-    ctx.remove_class("pill-off")
-    ctx.remove_class("pill-unknown")
-    if pill:
-        if vpn_up is True:
-            ctx.add_class("pill-ok")
-        elif vpn_up is False:
-            ctx.add_class("pill-off")
-        else:
-            ctx.add_class("pill-unknown")
+    for cls in ("ok", "warn", "link"):
+        ctx.remove_class(cls)
+    if pill_style:
+        ctx.add_class(pill_style)
+
+    feed.set_connection_state(usb_connected, online, tabs_title, tabs)
     render()
+
     menu = Gtk.Menu()
 
     def item(label_txt, fn):
@@ -519,19 +713,20 @@ def update(message, pill, vpn_up, tabs):
         it.connect("activate", fn)
         menu.append(it)
 
-    item("Открыть Nothing · Hub  (Super+Shift+N)", lambda *_: w.show_all() or w.present())
+    item("Открыть Nothing Hub  (Super+Shift+N)", lambda *_: w.show_all() or w.present())
     if pill:
-        item(pill, lambda *_: refresh())
-    item(message, lambda *_: refresh())
+        item(f"{dev_name} — {pill}", lambda *_: refresh())
     if data:
         menu.append(Gtk.SeparatorMenuItem())
         for name, _host, url in data[:16]:
             item(name[:46], lambda _, u=url: launch_pc(u))
     menu.append(Gtk.SeparatorMenuItem())
-    item("Из буфера → на телефон", send_clipboard)
+    item("Буфер → на телефон", send_clipboard)
     item("Отправить файл на телефон", lambda *_: w.show_all() or feed.pick_file())
     item("SMS / Сообщения", lambda *_: feed.open_sms())
-    item("Найти телефон (звонок)", lambda *_: feed.ring_phone())
+    item("Найти телефон", lambda *_: feed.ring_phone())
+    if usb_connected:
+        item("Экран телефона (scrcpy)", lambda *_: launch_mirror())
     item("Настройки GSConnect", lambda *_: threading.Thread(target=feed_bridge.gsconnect_preferences, daemon=True).start())
     item("Обновить", lambda *_: feed._refresh_all(refresh))
     item("Закрыть виджет", lambda *_: Gtk.main_quit())
@@ -545,17 +740,17 @@ snapshot = None
 
 def poll_tabs():
     global snapshot
-    msg, pill, vpn, tab_rows = readtabs()
+    dev_name, msg, pill, style, usb, online, tab_rows = readtabs()
     if tab_rows:
         snapshot = (time.monotonic(), list(tab_rows))
-    elif pill and msg.startswith(("Откройте Firefox", "Firefox спит", "Firefox не отвечает")) and snapshot:
+    elif usb and snapshot:
         age = int(time.monotonic() - snapshot[0])
         if age <= 180:
-            return f"Снимок вкладок · {age} с назад", pill, vpn, snapshot[1]
+            return dev_name, f"Снимок вкладок ({age} с назад)", pill, style, usb, online, snapshot[1]
         snapshot = None
     else:
         snapshot = None
-    return msg, pill, vpn, tab_rows
+    return dev_name, msg, pill, style, usb, online, tab_rows
 
 
 def refresh(*_):
@@ -570,9 +765,23 @@ def refresh(*_):
 
 import feed_ui
 
-feed = feed_ui.Feed(w, box, scroll, entry, send_box, act_box, ind, status, send_clipboard, refresh)
+feed = feed_ui.Feed(
+    w,
+    box,
+    scroll,
+    entry,
+    send_box,
+    act_box,
+    ind,
+    status,
+    settings_btn,
+    send_clipboard,
+    refresh,
+    launch_mirror,
+)
+atexit.register(lambda: getattr(feed.monitor, "close", lambda: None)())
 entry.connect("search-changed", render)
-update("Подключение…", "", None, [])
+update("Nothing Phone 2a", "Вкладки телефона", "Подключение…", "link", False, False, [])
 refresh()
 GLib.timeout_add_seconds(8, refresh)
 if "--panel" not in sys.argv:

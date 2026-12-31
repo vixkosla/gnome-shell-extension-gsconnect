@@ -1389,6 +1389,65 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                 </accessibility>
                               </object>
                             </child>
+                            <child>
+                              <object class="GtkListBoxRow" id="hub-only-notifications-row">
+                                <property name="height_request">56</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="action_name">settings.hub-only-notifications</property>
+                                <property name="selectable">False</property>
+                                <child>
+                                  <object class="GtkGrid">
+                                    <property name="visible">True</property>
+                                    <property name="can_focus">False</property>
+                                    <property name="margin_start">12</property>
+                                    <property name="margin_end">12</property>
+                                    <property name="hexpand">True</property>
+                                    <property name="vexpand">True</property>
+                                    <property name="column_spacing">12</property>
+                                    <child>
+                                      <object class="GtkLabel" id="hub-only-notifications-label">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">False</property>
+                                        <property name="halign">start</property>
+                                        <property name="valign">center</property>
+                                        <property name="hexpand">True</property>
+                                        <property name="vexpand">True</property>
+                                        <property name="label" translatable="yes">Hub-Only Phone Notifications</property>
+                                        <accessibility>
+                                          <relation type="label-for" target="hub-only-notifications-row"/>
+                                          <relation type="label-for" target="hub-only-notifications"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">0</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                    <child>
+                                      <object class="GtkSwitch" id="hub-only-notifications">
+                                        <property name="visible">True</property>
+                                        <property name="can_focus">True</property>
+                                        <property name="valign">center</property>
+                                        <property name="action_name">settings.hub-only-notifications</property>
+                                        <accessibility>
+                                          <relation type="controlled-by" target="hub-only-notifications-row"/>
+                                          <relation type="labelled-by" target="hub-only-notifications-label"/>
+                                        </accessibility>
+                                      </object>
+                                      <packing>
+                                        <property name="left_attach">1</property>
+                                        <property name="top_attach">0</property>
+                                      </packing>
+                                    </child>
+                                  </object>
+                                </child>
+                                <accessibility>
+                                  <relation type="controller-for" target="hub-only-notifications"/>
+                                  <relation type="labelled-by" target="hub-only-notifications-label"/>
+                                </accessibility>
+                              </object>
+                            </child>
                           </object>
                         </child>
                       </object>

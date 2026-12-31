@@ -326,7 +326,11 @@ const Source = GObject.registerClass({
 
         notification.connect('destroy', this._onNotificationDestroy.bind(this));
         notification.connect('notify::acknowledged', () => {
-            this.countUpdated();
+            try {
+                this.countUpdated();
+            } catch {
+                // Ignore destroyed DateMenu indicators on GNOME 50+
+            }
 
             // If acknowledged was set to false,
             // try to show the notification again

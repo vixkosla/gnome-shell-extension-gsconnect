@@ -38,6 +38,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <key name="discoverable" type="b">
       <default>true</default>
     </key>
+    <key name="direct-hosts" type="as">
+      <default>[]</default>
+      <summary>Direct IP hosts (e.g. Tailscale peers) probed for reconnection</summary>
+    </key>
     <key name="missing-openssl" type="b">
       <default>false</default>
     </key>
@@ -147,6 +151,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <key name="ignore-old-notifications" type="b">
       <default>true</default>
       <summary>Ignore stale, silent, and previously seen remote notifications</summary>
+    </key>
+    <key name="hub-only-notifications" type="b">
+      <default>false</default>
+      <summary>Suppress duplicate GNOME Shell banners while Nothing Hub is connected</summary>
+    </key>
+    <key name="muted-remote-apps" type="as">
+      <default>[]</default>
+      <summary>Remote application names muted on this desktop</summary>
     </key>
     <key name="applications" type="s">
       <default>'{}'</default>

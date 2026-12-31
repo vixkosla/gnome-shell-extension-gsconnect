@@ -30,7 +30,7 @@ _RULES = [
     )
 ]
 
-# Redact only real authentication/OTP/password notifications, not arbitrary years/prices/order numbers.
+# Redact only real authentication/OTP/password notifications.
 _SECRET_KW = re.compile(
     r'\b(?:код(?:а|ом|ы|у)?\s+(?:подтверждени\w*|входа|доступа|безопасности|авторизаци\w*)|'
     r'одноразов\w*\s+код\w*|проверочн\w*\s+код\w*|'
@@ -90,7 +90,6 @@ def format_hub_event(raw):
     if not title and not body:
         return None
 
-    # Avoid repeating appName in title when identical (e.g. bank apps)
     if title == app and body:
         title, body = body, ''
 
@@ -98,7 +97,7 @@ def format_hub_event(raw):
     if is_secret:
         if _SECRET_KW.search(app):
             app = 'Телефон'
-        title = 'Защищённое уведомление (код/пароль скрыт)'
+        title = 'Защищённое уведомление (код скрыт)'
         body = ''
 
     ts_ms = int(raw.get('time', 0) or 0)
@@ -119,6 +118,7 @@ def format_hub_event(raw):
         'request_reply_id': str(raw.get('requestReplyId', '')),
         'actions': [str(a) for a in (raw.get('actions') or []) if str(a).strip()][:3],
         'totp_code': totp_code,
+        'icon_path': str(raw.get('iconPath', '')),
         'is_clearable': bool(raw.get('isClearable', True)),
         'is_secret': is_secret,
     }
@@ -167,7 +167,7 @@ def _parse_local(interface, member, args, sender, serial, skip_gsconnect=True):
     if is_secret:
         if _SECRET_KW.search(app):
             app = ''
-        title, body = 'Защищённое уведомление (код/пароль скрыт)', ''
+        title, body = 'Защищённое уведомление (код скрыт)', ''
 
     origin = 'Телефон' if phone else 'ПК'
     return (
@@ -184,6 +184,7 @@ def _parse_local(interface, member, args, sender, serial, skip_gsconnect=True):
             'request_reply_id': '',
             'actions': [],
             'totp_code': '',
+            'icon_path': '',
             'is_clearable': True,
             'is_secret': is_secret,
         },
@@ -191,22 +192,35 @@ def _parse_local(interface, member, args, sender, serial, skip_gsconnect=True):
 
 
 class InputHandle:
-    """Keeps both D-Bus connections alive until the Hub exits."""
+    """Keeps both D-Bus connections alive and cleanly unregisters on exit."""
 
-    def __init__(self, monitor_bus, signal_bus):
+    def __init__(self, monitor_bus, signal_bus, client_name):
         self.monitor_bus = monitor_bus
         self.signal_bus = signal_bus
+        self.client_name = client_name
+
+    def close(self):
+        try:
+            feed_bridge.hub_unregister_client(self.client_name, self.signal_bus)
+        except Exception:
+            pass
+        for b in (self.monitor_bus, self.signal_bus):
+            try:
+                b.close()
+            except Exception:
+                pass
 
 
-def start(on_add, on_remove=None):
+def start(on_add, on_remove=None, on_config=None):
     """Start native GSConnect Hub subscription + local PC D-Bus monitor."""
     loop = DBusGMainLoop()
     signal_bus = dbus.SessionBus(private=True, mainloop=loop)
     monitor_bus = dbus.SessionBus(private=True, mainloop=loop)
+    client_name = signal_bus.get_unique_name()
     hub_active = {'value': False}
 
-    def deliver_add(event):
-        on_add(event)
+    def deliver_add(event, silent=False):
+        on_add(event, silent=silent)
         return GLib.SOURCE_REMOVE
 
     def deliver_remove(uid):
@@ -214,32 +228,44 @@ def start(on_add, on_remove=None):
             on_remove(uid)
         return GLib.SOURCE_REMOVE
 
+    def deliver_config():
+        if on_config:
+            on_config()
+        return GLib.SOURCE_REMOVE
+
     def hydrate_from_hub():
+        registered = feed_bridge.hub_register_client(client_name, signal_bus)
         items = feed_bridge.hub_get_notifications()
         if items is None:
             hub_active['value'] = False
             return False
-        hub_active['value'] = True
-        # Oldest first so newest ends up at top of feed
+        hub_active['value'] = bool(registered or items is not None)
         for raw in reversed(items):
             ev = format_hub_event(raw)
             if ev:
-                GLib.idle_add(deliver_add, ev)
+                GLib.idle_add(deliver_add, ev, True)
+        GLib.idle_add(deliver_config)
         return True
 
     def on_hub_added(raw_dict):
         hub_active['value'] = True
         ev = format_hub_event(raw_dict)
         if ev:
-            GLib.idle_add(deliver_add, ev)
+            GLib.idle_add(deliver_add, ev, False)
 
     def on_hub_removed(device_id, remote_id):
         uid = make_remote_uid(device_id, remote_id)
         GLib.idle_add(deliver_remove, uid)
 
+    def on_hub_config_changed(_device_id):
+        GLib.idle_add(deliver_config)
+
     def on_name_owner_changed(name, _old_owner, new_owner):
-        if str(name) == _GS and str(new_owner):
-            GLib.timeout_add(400, lambda: (hydrate_from_hub() and False) or False)
+        if str(name) == _GS:
+            if str(new_owner):
+                GLib.timeout_add(450, lambda: (hydrate_from_hub() and False) or False)
+            else:
+                hub_active['value'] = False
 
     signal_bus.add_signal_receiver(
         on_hub_added,
@@ -252,6 +278,13 @@ def start(on_add, on_remove=None):
         on_hub_removed,
         dbus_interface=_GS_HUB_IFACE,
         signal_name='NotificationRemoved',
+        bus_name=_GS,
+        path=_GS_HUB_PATH,
+    )
+    signal_bus.add_signal_receiver(
+        on_hub_config_changed,
+        dbus_interface=_GS_HUB_IFACE,
+        signal_name='ConfigChanged',
         bus_name=_GS,
         path=_GS_HUB_PATH,
     )
@@ -282,7 +315,7 @@ def start(on_add, on_remove=None):
             return
         kind, payload = parsed
         if kind == 'add':
-            GLib.idle_add(deliver_add, payload)
+            GLib.idle_add(deliver_add, payload, False)
         elif kind == 'remove':
             GLib.idle_add(deliver_remove, payload)
         return dbus.lowlevel.HANDLER_RESULT_HANDLED
@@ -303,4 +336,4 @@ def start(on_add, on_remove=None):
         signal_bus.close()
         raise
 
-    return InputHandle(monitor_bus, signal_bus)
+    return InputHandle(monitor_bus, signal_bus, client_name)

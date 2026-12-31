@@ -1288,4 +1288,8 @@ msgstr "Игнорировать старые и повторные уведом
 msgid "Sync Existing Notifications on Connect"
 msgstr "Запрашивать существующие уведомления при подключении"
 
+#: data/ui/preferences-device-panel.ui:1418
+msgid "Hub-Only Phone Notifications"
+msgstr "Показывать уведомления телефона только в Nothing Hub"
+
 

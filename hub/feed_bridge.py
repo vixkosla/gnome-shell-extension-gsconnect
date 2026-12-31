@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Hybrid GSConnect (Wi-Fi) + Notification Hub + MPRIS + ADB bridge."""
+"""Hybrid GSConnect (Wi-Fi / Tailscale) + Notification Hub + MPRIS + ADB bridge."""
+import json
 import os
 import re
 import subprocess
@@ -46,8 +47,36 @@ def _hub_iface(bus=None):
     return dbus.Interface(bus.get_object(_GS_DEST, _GS_HUB_PATH), _GS_HUB_IFACE)
 
 
+def tailscale_phone_info():
+    """Return (online, ipv4, hostname) for the Android Tailscale peer."""
+    try:
+        raw = subprocess.check_output(
+            ["tailscale", "status", "--json"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            text=True,
+        )
+        data = json.loads(raw)
+        peers = list((data.get("Peer") or {}).values())
+        # Prefer explicit nothing-phone-evox peer first
+        for peer in peers:
+            if peer.get("HostName") == "nothing-phone-evox":
+                ips = peer.get("TailscaleIPs") or []
+                ip4 = next((ip for ip in ips if "." in ip), "")
+                return bool(peer.get("Online", False)), ip4, "nothing-phone-evox"
+        # Fallback: any online Android peer
+        for peer in peers:
+            if peer.get("OS") == "android" and peer.get("Online"):
+                ips = peer.get("TailscaleIPs") or []
+                ip4 = next((ip for ip in ips if "." in ip), "")
+                return True, ip4, str(peer.get("HostName") or "android")
+    except Exception:
+        pass
+    return False, "", ""
+
+
 def gsconnect_devices():
-    """Return list of dicts for managed GSConnect devices (connected paired first)."""
+    """Return list of managed GSConnect devices sorted (connected paired first)."""
     try:
         bus = _session_bus()
         om = dbus.Interface(
@@ -77,7 +106,7 @@ def gsconnect_devices():
 
 
 def gsconnect_status():
-    """Return (device_path, name, battery_pct, charging) for connected paired phone, or None."""
+    """Return (device_path, device_id, name, battery_pct, charging) for connected paired phone, or None."""
     try:
         bus = _session_bus()
     except Exception:
@@ -92,7 +121,6 @@ def gsconnect_status():
         try:
             acts = dbus.Interface(bus.get_object(_GS_DEST, path), "org.gtk.Actions")
             desc = acts.Describe("battery")
-            # desc = (enabled, param_type, [ (charging, icon, level, time) ])
             if desc and len(desc) >= 3 and desc[2]:
                 st = desc[2][0]
                 charging = bool(st[0])
@@ -101,12 +129,12 @@ def gsconnect_status():
                     pct = level
         except Exception:
             pass
-        return path, dev["name"], pct, charging
+        return path, dev["id"], dev["name"], pct, charging
     return None
 
 
 def gsconnect_service_action(action_name, param=None):
-    """Invoke a service-level GSConnect GAction (e.g. 'refresh', 'preferences')."""
+    """Invoke a service-level GSConnect GAction (e.g. 'refresh', 'preferences', 'connect')."""
     try:
         bus = _session_bus()
         acts = dbus.Interface(bus.get_object(_GS_DEST, _GS_PATH), "org.gtk.Actions")
@@ -118,7 +146,7 @@ def gsconnect_service_action(action_name, param=None):
 
 
 def gsconnect_action(action_name, param=None, device_path=None):
-    """Invoke a GSConnect action on the connected phone over Wi-Fi."""
+    """Invoke a GSConnect action on the connected phone over Wi-Fi / Tailscale."""
     if device_path is None:
         info = gsconnect_status()
         if not info:
@@ -140,7 +168,6 @@ def gsconnect_action(action_name, param=None, device_path=None):
 
 
 def gsconnect_share_file(filepath, open_on_device=False):
-    """Send a local file to the connected phone via GSConnect Wi-Fi."""
     if not filepath or not os.path.isfile(filepath):
         return False, "Файл не найден"
     uri = "file://" + os.path.abspath(filepath)
@@ -148,7 +175,6 @@ def gsconnect_share_file(filepath, open_on_device=False):
 
 
 def gsconnect_share_text(text):
-    """Send plain text to the connected phone via GSConnect Wi-Fi."""
     text = (text or "").strip()
     if not text:
         return False, "Пустой текст"
@@ -156,17 +182,22 @@ def gsconnect_share_text(text):
 
 
 def gsconnect_sms():
-    """Open GSConnect Messaging window for the connected phone."""
     return gsconnect_action("sms")
 
 
 def gsconnect_refresh():
-    """Trigger GSConnect LAN discovery broadcast."""
     return gsconnect_service_action("refresh")
 
 
+def gsconnect_connect_host(host):
+    host = (host or "").strip()
+    if not host:
+        return False, "Не указан адрес"
+    uri = host if "://" in host else f"lan://{host}"
+    return gsconnect_service_action("connect", uri)
+
+
 def gsconnect_preferences():
-    """Open GSConnect Preferences window."""
     return gsconnect_service_action("preferences")
 
 
@@ -188,7 +219,6 @@ def _unpack_hub_item(raw):
 
 
 def hub_get_notifications():
-    """Fetch active structured phone notifications from the GSConnect fork Hub."""
     try:
         items = _hub_iface().GetNotifications()
         return [_unpack_hub_item(it) for it in items]
@@ -196,19 +226,79 @@ def hub_get_notifications():
         return None
 
 
+def hub_get_config(device_id=""):
+    try:
+        raw = _hub_iface().GetHubConfig(dbus.String(device_id or ""))
+        return {
+            "deviceId": str(raw.get("deviceId", "")),
+            "deviceName": str(raw.get("deviceName", "")),
+            "ignoreOld": bool(raw.get("ignoreOld", True)),
+            "syncExisting": bool(raw.get("syncExisting", False)),
+            "hubOnly": bool(raw.get("hubOnly", False)),
+            "mutedApps": [str(a) for a in (raw.get("mutedApps") or [])],
+            "directHosts": [str(h) for h in (raw.get("directHosts") or [])],
+            "hubClients": int(raw.get("hubClients", 0) or 0),
+        }
+    except Exception:
+        return None
+
+
+def hub_set_option(device_id, key, value):
+    try:
+        if isinstance(value, bool):
+            variant = dbus.Boolean(value)
+        elif isinstance(value, (list, tuple)):
+            variant = dbus.Array([dbus.String(str(x)) for x in value], signature="s")
+        else:
+            variant = dbus.String(str(value))
+        ok = bool(_hub_iface().SetHubOption(dbus.String(device_id or ""), dbus.String(key), variant))
+        return ok, "Сохранено" if ok else "Не удалось изменить настройку"
+    except Exception as exc:
+        return False, f"GSConnect Hub: {exc}"
+
+
+def hub_set_remote_app_muted(device_id, app_name, muted):
+    if not app_name:
+        return False, "Неизвестное приложение"
+    try:
+        ok = bool(
+            _hub_iface().SetRemoteAppMuted(
+                dbus.String(device_id or ""),
+                dbus.String(app_name),
+                dbus.Boolean(bool(muted)),
+            )
+        )
+        msg = f"Скрыто: {app_name}" if muted else f"Возвращено: {app_name}"
+        return ok, msg if ok else "Не удалось обновить список"
+    except Exception as exc:
+        return False, f"GSConnect Hub: {exc}"
+
+
+def hub_register_client(client_name, bus=None):
+    try:
+        return bool(_hub_iface(bus).RegisterClient(dbus.String(client_name)))
+    except Exception:
+        return False
+
+
+def hub_unregister_client(client_name, bus=None):
+    try:
+        return bool(_hub_iface(bus).UnregisterClient(dbus.String(client_name)))
+    except Exception:
+        return False
+
+
 def hub_dismiss_notification(device_id, remote_id):
-    """Dismiss a notification on phone, GNOME Shell, and Hub."""
     if not device_id or not remote_id:
         return False, "Нет идентификатора уведомления"
     try:
         ok = bool(_hub_iface().DismissNotification(dbus.String(device_id), dbus.String(remote_id)))
-        return ok, "Скрыто на телефоне" if ok else "Устройство не найдено"
+        return ok, "Закрыто на телефоне" if ok else "Устройство не найдено"
     except Exception as exc:
         return False, f"GSConnect Hub: {exc}"
 
 
 def hub_reply_notification(device_id, request_reply_id, message):
-    """Send an inline reply to a remote notification."""
     if not device_id or not request_reply_id or not (message or "").strip():
         return False, "Пустой ответ"
     try:
@@ -225,7 +315,6 @@ def hub_reply_notification(device_id, request_reply_id, message):
 
 
 def hub_activate_action(device_id, remote_id, action_label):
-    """Trigger a remote Android notification action button."""
     if not device_id or not remote_id or not action_label:
         return False, "Некорректное действие"
     try:
@@ -242,7 +331,6 @@ def hub_activate_action(device_id, remote_id, action_label):
 
 
 def hub_copy_totp(device_id, remote_id, code):
-    """Copy a notification OTP code to clipboard and dismiss remotely."""
     if not device_id or not remote_id or not code:
         return False, "Код недоступен"
     try:
@@ -271,7 +359,6 @@ def _clean_mpris_label(bus_name):
 
 
 def _mpris_players():
-    """Return sorted list of MPRIS players: (priority, source, app, title, artist, playing, bus_name)."""
     try:
         bus = _session_bus()
         names = bus.list_names()
@@ -328,7 +415,7 @@ def _mpris_players():
 
 
 def player(raw):
-    """Parse Android `dumpsys media_session` output (kept for unit checks & ADB fallback)."""
+    """Parse Android `dumpsys media_session` output (unit checks & ADB fallback)."""
     target = re.search(r"Media button session is ([\w.]+)/", raw)
     if not target or target[1] in ("org.kde.kdeconnect_tp", "com.android.server.telecom"):
         return None
@@ -346,10 +433,7 @@ def player(raw):
 
 
 def media(key=None, player_index=0):
-    """Query or control active media session (Phone via GSConnect/ADB, or PC via MPRIS).
-
-    Returns `[badge, title, playing, subtitle, total_players, active_index]` or None.
-    """
+    """Query or control active media session (Phone via GSConnect/ADB, or PC via MPRIS)."""
     mpris_method = {"previous": "Previous", "play-pause": "PlayPause", "next": "Next"}.get(key)
     players = _mpris_players()
     if players:
@@ -362,10 +446,9 @@ def media(key=None, player_index=0):
                 getattr(iface, mpris_method)()
             except Exception:
                 pass
-        badge = f"{source} · {app}"
+        badge = f"{app} ({source})"
         return [badge, title[:140], playing, artist[:100], len(players), idx]
 
-    # Fallback: ADB media_session when USB is connected
     cmd = ["adb", "-s", serial, "shell"]
     try:
         raw = subprocess.check_output(
@@ -383,4 +466,4 @@ def media(key=None, player_index=0):
             subprocess.run(cmd + ["cmd", "media_session", "dispatch", key], timeout=3, check=True)
         except Exception:
             pass
-    return [f"Телефон · {session[0]}", session[1], session[2], "", 1, 0]
+    return [f"{session[0]} (Телефон)", session[1], session[2], "", 1, 0]

@@ -623,6 +623,23 @@ const NotificationPlugin = GObject.registerClass({
         }
     }
 
+    _isRemoteAppMuted(appName) {
+        if (!appName)
+            return false;
+
+        const lower = String(appName).trim().toLowerCase();
+
+        if (!lower)
+            return false;
+
+        try {
+            const muted = this.settings.get_strv('muted-remote-apps');
+            return muted.some(name => name.trim().toLowerCase() === lower);
+        } catch {
+            return false;
+        }
+    }
+
     /**
      * Handle an incoming notification or closed report.
      *
@@ -636,6 +653,10 @@ const NotificationPlugin = GObject.registerClass({
                 this.device.id,
                 packet.body.id
             );
+
+        // Remote app explicitly muted by user on this desktop
+        } else if (this._isRemoteAppMuted(packet.body.appName)) {
+            debug(`Ignoring muted remote app notification: ${packet.body.appName}`);
 
         // A normal, remote notification
         } else if (!this._shouldIgnoreNotification(packet)) {
@@ -955,23 +976,31 @@ const NotificationPlugin = GObject.registerClass({
                 ? Gio.NotificationPriority.LOW
                 : Gio.NotificationPriority.NORMAL;
 
-            // Show the notification
-            this.device.showNotification({
-                id: id,
-                title: title,
-                body: body,
-                icon: icon,
-                priority: priority,
-                action: action,
-                buttons: buttons,
-            });
+            const hub = this.device.service?.notificationHub;
+            const suppressDesktop =
+                this.settings.get_boolean('hub-only-notifications') &&
+                Boolean(hub?.hasClients);
+
+            // Show the notification in GNOME Shell unless delegated exclusively
+            // to an actively connected Notification Hub client
+            if (!suppressDesktop) {
+                this.device.showNotification({
+                    id: id,
+                    title: title,
+                    body: body,
+                    icon: icon,
+                    priority: priority,
+                    action: action,
+                    buttons: buttons,
+                });
+            }
 
             // Publish structured event to the Notification Hub D-Bus interface
             const iconPath = (icon instanceof Gio.FileIcon)
                 ? (icon.get_file()?.get_path() || '')
                 : '';
             const parsedTime = Number(packet.body.time);
-            this.device.service?.notificationHub?.addNotification({
+            hub?.addNotification({
                 deviceId: this.device.id,
                 deviceName: this.device.name,
                 remoteId: String(packet.body.id),

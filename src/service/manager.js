@@ -454,11 +454,14 @@ const Manager = GObject.registerClass({
      * @returns {boolean} Always %true
      */
     _reconnect() {
+        let hasDisconnectedPaired = false;
+
         for (const [id, device] of this.devices) {
             if (device.connected)
                 continue;
 
             if (device.paired) {
+                hasDisconnectedPaired = true;
                 this.identify(device.settings.get_string('last-connection'));
                 continue;
             }
@@ -468,7 +471,30 @@ const Manager = GObject.registerClass({
             device.destroy();
         }
 
+        if (hasDisconnectedPaired)
+            this._identifyDirectHosts();
+
         return GLib.SOURCE_CONTINUE;
+    }
+
+    _identifyDirectHosts() {
+        let hosts = [];
+
+        try {
+            hosts = this.settings.get_strv('direct-hosts');
+        } catch {
+            return;
+        }
+
+        for (const raw of hosts) {
+            const host = raw.trim();
+
+            if (!host)
+                continue;
+
+            const uri = host.includes('://') ? host : `lan://${host}`;
+            this.identify(uri);
+        }
     }
 
     /**
@@ -494,6 +520,7 @@ const Manager = GObject.registerClass({
             // Otherwise have each backend broadcast to it's network
             } else {
                 this.backends.forEach(backend => backend.broadcast());
+                this._identifyDirectHosts();
             }
         } catch (e) {
             logError(e);

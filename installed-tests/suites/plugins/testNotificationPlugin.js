@@ -534,6 +534,94 @@ describe('The notification plugin', function () {
             expect(remotePlugin.copyText).toHaveBeenCalledWith('hub-otp-1', '4829');
             expect(hub.GetNotifications().length).toBe(0);
         });
+
+        it('supports remote app muting, Hub config options, and safe hub-only fallback', async function () {
+            remotePlugin.clearCache();
+            remotePlugin.settings.set_boolean('ignore-old-notifications', true);
+            remotePlugin.settings.set_boolean('hub-only-notifications', false);
+            remotePlugin.settings.set_strv('muted-remote-apps', []);
+
+            const origService = remotePlugin.device._service;
+            remotePlugin.device._service = {
+                notificationHub: hub,
+                send_notification: () => {},
+                withdraw_notification: () => {},
+            };
+
+            try {
+                // Mute noisy Android app
+                expect(hub.SetRemoteAppMuted(remotePlugin.device.id, 'Breezy Weather', true)).toBeTrue();
+                const cfg = hub.GetHubConfig(remotePlugin.device.id);
+                expect(cfg.mutedApps.deepUnpack()).toEqual(['Breezy Weather']);
+
+                const now = Date.now();
+                remotePlugin.handlePacket({
+                    id: now,
+                    type: 'kdeconnect.notification',
+                    hasPayload: () => false,
+                    body: {
+                        appName: 'Breezy Weather',
+                        id: 'muted-1',
+                        title: 'Rain soon',
+                        text: 'In 10 minutes',
+                        time: String(now - 500),
+                    },
+                });
+                await Promise.resolve();
+                expect(remotePlugin.device.showNotification).not.toHaveBeenCalled();
+                expect(hub.GetNotifications().length).toBe(0);
+
+                // Enable hub-only mode WITHOUT a live registered client -> GNOME Shell STILL shows it!
+                expect(hub.SetHubOption(
+                    remotePlugin.device.id,
+                    'hub-only-notifications',
+                    new GLib.Variant('b', true)
+                )).toBeTrue();
+
+                remotePlugin.handlePacket({
+                    id: now + 1000,
+                    type: 'kdeconnect.notification',
+                    hasPayload: () => false,
+                    body: {
+                        appName: 'Telegram',
+                        id: 'hub-only-fallback-1',
+                        title: 'Alice',
+                        text: 'Must still show when Hub offline',
+                        time: String(now + 500),
+                    },
+                });
+                await Promise.resolve();
+                expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+                expect(hub.GetNotifications().length).toBe(1);
+
+                // Register live Hub client -> GNOME Shell banner suppressed, Hub still receives it!
+                expect(hub.RegisterClient(':1.999')).toBeTrue();
+                remotePlugin.handlePacket({
+                    id: now + 2000,
+                    type: 'kdeconnect.notification',
+                    hasPayload: () => false,
+                    body: {
+                        appName: 'Telegram',
+                        id: 'hub-only-active-1',
+                        title: 'Alice',
+                        text: 'Only in Hub while connected',
+                        time: String(now + 1500),
+                    },
+                });
+                await Promise.resolve();
+                expect(remotePlugin.device.showNotification.calls.count()).toBe(1);
+                expect(hub.GetNotifications().length).toBe(2);
+
+                // Unregister client -> back to safety fallback
+                expect(hub.UnregisterClient(':1.999')).toBeTrue();
+                expect(hub.hasClients).toBeFalse();
+            } finally {
+                remotePlugin.device._service = origService;
+                remotePlugin.settings.set_boolean('hub-only-notifications', false);
+                remotePlugin.settings.set_strv('muted-remote-apps', []);
+                remotePlugin.clearCache();
+            }
+        });
     });
 
     describe('ignores notifications', function () {
